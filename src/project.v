@@ -1,12 +1,12 @@
 /*
- * "Drop" Part 0 (wakes only) — Gate-optimized edition (<900 gates)
- * VGA 640x480@60Hz, Tiny Tapeout compatible
+ * "Drop" Part 0 (wakes only) — Pipelined for GF180MCU 1x1 tile timing signoff
+ * VGA 640x480@60Hz (25.175 MHz), Tiny Tapeout compatible
  * Based on "Drop" by Renaldas Zioma, Erik Hemming, Matthias Kampa (Apache-2.0)
  */
 
 `default_nettype none
 
-module  tt_um_officialasyrafrahim_vgadrop(
+module tt_um_officialasyrafrahim_vgadrop (
   input  wire [7:0] ui_in,    // Dedicated inputs
   output wire [7:0] uo_out,   // Dedicated outputs
   input  wire [7:0] uio_in,   // IOs: Input path
@@ -17,25 +17,16 @@ module  tt_um_officialasyrafrahim_vgadrop(
   input  wire       rst_n     // reset_n - low to reset
 );
 
-  // VGA signals
-  wire hsync;
-  wire vsync;
-  wire [1:0] R;
-  wire [1:0] G;
-  wire [1:0] B;
-
-  // TinyVGA PMOD pinout
-  assign uo_out  = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]};
   assign uio_out = 8'd0;
   assign uio_oe  = 8'd0;
 
-  wire _unused_ok = &{ena, ui_in, uio_in, 1'b0};
-
   // VGA sync and coordinates
+  wire hsync;
+  wire vsync;
   wire [9:0] x;
   wire [9:0] y;
   wire video_active;
-  hvsync_generator hvsync_gen(
+  hvsync_generator hvsync_gen (
     .clk(clk),
     .reset(~rst_n),
     .hsync(hsync),
@@ -55,60 +46,260 @@ module  tt_um_officialasyrafrahim_vgadrop(
   end
 
   // -------------------------------------------------------------------------
-  // 1. Distance r = (2*py^2 + px^2) / 32 using ONE time-shared 7x7 squarer
+  // Stage 1: Coordinate offset and abs on 80x60 grid
   // -------------------------------------------------------------------------
-  wire [6:0] cx4 = {3'b101, frame[6:3]}; // 80 + frame/8  (zero-gate constant add)
-  wire [6:0] cy4 = {2'b01,  frame[6:2]}; // 64 + frame/4  (zero-gate constant add)
+  wire [5:0] cx8 = {3'b101, frame[6:4]};            // 40..47 (x = 320..376)
+  wire [5:0] cy8 = 6'd30 + {2'b00, frame[6:3]};     // 30..45 (y = 240..360)
 
-  wire [7:0] px4 = x[9:2] - {1'b0, cx4}; // signed 8-bit: -95..+79
-  wire [7:0] py4 = y[9:2] - {1'b0, cy4}; // signed 8-bit: -95..+67
+  wire [6:0] px8 = x[9:3] - {1'b0, cx8};            // signed 7-bit: -47..+59
+  wire [6:0] py8 = y[9:3] - {1'b0, cy8};            // signed 7-bit: -45..+35
 
-  // 1's-complement abs avoids carry chains (0.5-block symmetry offset)
-  wire [6:0] abs_px4 = px4[7] ? ~px4[6:0] : px4[6:0];
-  wire [6:0] abs_py4 = py4[7] ? ~py4[6:0] : py4[6:0];
+  wire [5:0] abs_px8 = px8[6] ? ~px8[5:0] : px8[5:0];
+  wire [5:0] abs_py8 = py8[6] ? ~py8[5:0] : py8[5:0];
 
-  wire [6:0]  sq_in  = (x == 10'd640) ? abs_py4 : abs_px4;
-  wire [13:0] sq_out = sq_in * sq_in;
-
-  reg [12:0] r1;
+  reg [5:0] sq_in_q;
+  reg       is_line_y_q;
   always @(posedge clk) begin
-    if (~rst_n)
-      r1 <= 13'd0;
-    else if (x == 10'd640)
-      r1 <= sq_out[12:0]; // py4^2 mod 8192
+    if (~rst_n) begin
+      sq_in_q     <= 6'd0;
+      is_line_y_q <= 1'b0;
+    end else begin
+      is_line_y_q <= (x == 10'd640);
+      sq_in_q     <= (x == 10'd640) ? abs_py8 : abs_px8;
+    end
   end
 
-  wire [12:0] r_half = r1 + sq_out[13:1]; // (2*py4^2 + px4^2) >> 1
+  // -------------------------------------------------------------------------
+  // Stage 2: Shared 6x6 squarer (Y latched on blanking, X live)
+  // -------------------------------------------------------------------------
+  wire [11:0] sq_out = {6'd0, sq_in_q} * {6'd0, sq_in_q};
+
+  reg [10:0] r1_q;
+  reg [10:0] sq_x_q;
+  always @(posedge clk) begin
+    if (~rst_n) begin
+      r1_q   <= 11'd0;
+      sq_x_q <= 11'd0;
+    end else begin
+      if (is_line_y_q)
+        r1_q <= sq_out[10:0];
+      sq_x_q <= sq_out[11:1];
+    end
+  end
 
   // -------------------------------------------------------------------------
-  // 2. Radial wake ripple: dot5 = dot[7:3], dot2 = ((dot^2)*frame) >> 15
+  // Stage 3: Elliptical sum and zoom-on-snare barrel shift
   // -------------------------------------------------------------------------
-  wire [2:0] shift_r  = (frame[6:4] + 3'd1) >> 1; // 0..4 zoom-on-snare shift
-  wire [8:0] r_s      = r_half >> shift_r;
-  wire [3:0] inv_f    = ~frame[6:3];              // approx (128 - frame) >> 3
+  wire [10:0] r_half    = r1_q + sq_x_q;
+  wire [3:0]  shift_tmp = {1'b0, frame[6:4]} + 4'd1;
+  wire [2:0]  shift_r   = shift_tmp[3:1];
+  wire [10:0] r_shifted = r_half >> shift_r;
 
-  wire [7:0] dot_prod = r_s[8:1] * inv_f;         // 8x4 truncated multiply
-  wire [4:0] dot5     = dot_prod[7:3];            // equivalent to dot[7:3]
-
-  wire [9:0] dot_sq   = dot5 * dot5;              // 5x5 squarer
-  wire [5:0] dot2     = dot_sq[9:5] * frame[6:4]; // 5x3 mod-64 wake modulation
+  reg [6:0] r_s_q;
+  always @(posedge clk) begin
+    if (~rst_n)
+      r_s_q <= 7'd0;
+    else
+      r_s_q <= r_shifted[6:0];
+  end
 
   // -------------------------------------------------------------------------
-  // 3. Diagonal wakes (full 640x480, factored for mode_a=1, mode_b=1)
-  //    stripes = (k+1)*(py - px) + py - px/2, where k = frame[6:5]
+  // Stage 4: Radial zoom scale (7x4 multiply)
   // -------------------------------------------------------------------------
-  wire [5:0] p_y_lo = {py4[3:0], y[1:0]};
-  wire [6:0] p_x_lo = {px4[4:0], x[1:0]};
-  wire [5:0] diff   = p_y_lo - p_x_lo[5:0];
-  wire [1:0] k      = frame[6:5];
+  wire [3:0]  inv_f    = ~frame[6:3];
+  wire [10:0] dot_prod = {4'd0, r_s_q} * {7'd0, inv_f};
+
+  reg [3:0] dot4_q;
+  always @(posedge clk) begin
+    if (~rst_n)
+      dot4_q <= 4'd0;
+    else
+      dot4_q <= dot_prod[6:3];
+  end
+
+  // -------------------------------------------------------------------------
+  // Stage 5: Radial wake parabola (4x4 squarer + 4x3 multiply)
+  // -------------------------------------------------------------------------
+  wire [7:0] dot_sq   = {4'd0, dot4_q} * {4'd0, dot4_q};
+  wire [6:0] dot2_raw = {3'd0, dot_sq[7:4]} * {4'd0, frame[6:4]};
+
+  reg [5:0] dot2_q;
+  always @(posedge clk) begin
+    if (~rst_n)
+      dot2_q <= 6'd0;
+    else
+      dot2_q <= {dot2_raw[4:0], 1'b0};
+  end
+
+  // -------------------------------------------------------------------------
+  // Stage 6: Full-resolution diagonal wakes + dedicated output registers
+  // -------------------------------------------------------------------------
+  wire [5:0] p_y_lo  = {py8[2:0], y[2:0]};
+  wire [6:0] p_x_lo  = {px8[3:0], x[2:0]};
+  wire [5:0] diff    = p_y_lo - p_x_lo[5:0];
+  wire [1:0] k       = frame[6:5];
 
   wire [5:0] k_diff  = (k[0] ? {diff[4:0], 1'b0} : diff) +
                        (k[1] ? {diff[4:0], 1'b0} : 6'd0);
   wire [5:0] stripes = k_diff + p_y_lo - p_x_lo[6:1];
-  wire [5:0] out     = dot2 + stripes;
+  wire [5:0] out     = dot2_q + stripes;
 
-  // Part 0 wakes monochrome output
   wire pixel = video_active & (&out[5:3]);
-  assign {R, G, B} = {6{pixel}};
+
+  // Keep 6 separate RGB flip-flops so no single cell drives 6 output loads
+  (* keep = "true" *) reg r0_q;
+  (* keep = "true" *) reg r1_out_q;
+  (* keep = "true" *) reg g0_q;
+  (* keep = "true" *) reg g1_q;
+  (* keep = "true" *) reg b0_q;
+  (* keep = "true" *) reg b1_q;
+  reg hsync_q;
+  reg vsync_q;
+
+  always @(posedge clk) begin
+    if (~rst_n) begin
+      r0_q     <= 1'b0;
+      r1_out_q <= 1'b0;
+      g0_q     <= 1'b0;
+      g1_q     <= 1'b0;
+      b0_q     <= 1'b0;
+      b1_q     <= 1'b0;
+      hsync_q  <= 1'b1;
+      vsync_q  <= 1'b1;
+    end else begin
+      r0_q     <= pixel;
+      r1_out_q <= pixel;
+      g0_q     <= pixel;
+      g1_q     <= pixel;
+      b0_q     <= pixel;
+      b1_q     <= pixel;
+      hsync_q  <= hsync;
+      vsync_q  <= vsync;
+    end
+  end
+
+  // TinyVGA PMOD pinout: {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]}
+  assign uo_out = {hsync_q, b0_q, g0_q, r0_q, vsync_q, b1_q, g1_q, r1_out_q};
+
+  wire _unused_ok = &{
+    ena, ui_in, uio_in,
+    shift_tmp[0], r_shifted[10:7],
+    dot_prod[10:7], dot_prod[2:0],
+    dot_sq[3:0], dot2_raw[6:5],
+    out[2:0], 1'b0
+  };
 
 endmodule
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
